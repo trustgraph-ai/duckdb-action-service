@@ -8,8 +8,8 @@ Inputs:
     query: QuerySpecArtifact — a query specification with table,
     columns, filters, ordering, limit, group_by, and aggregations.
 
-Returns:
-    TabularArtifact with the query results.
+Outputs:
+    results: TabularArtifact with the query results.
 
 Example remote-action config:
 {
@@ -31,6 +31,8 @@ logger = logging.getLogger(__name__)
 
 default_ident = "duckdb-action-service"
 default_topic = "duckdb-query"
+
+BATCH_SIZE = 20
 
 FILTER_OPS = {
     "eq": "=",
@@ -289,6 +291,13 @@ def type_name(duckdb_type):
 
 class Processor(RemoteActionService):
 
+    inputs = {
+        "query": {"artifact-type": "QuerySpecArtifact"},
+    }
+    outputs = {
+        "results": {"artifact-type": "TabularArtifact"},
+    }
+
     def __init__(self, **params):
         db_path = params.pop("db_path", None) or os.environ.get(
             "DUCKDB_PATH", "/data/duckdb.data"
@@ -305,30 +314,32 @@ class Processor(RemoteActionService):
             f"tables: {', '.join(sorted(self.table_names))}"
         )
 
-    async def execute(self, inputs, user_context):
+    async def process(self, invocation, inputs):
 
-        query_spec = inputs.get("query")
+        if "query" not in inputs:
+            raise ValueError(
+                "Missing 'query' (QuerySpecArtifact). "
+                f"Available tables: "
+                f"{', '.join(sorted(self.table_names))}"
+            )
 
-        if query_spec and isinstance(query_spec, dict):
-            if "type" in query_spec:
-                return self.execute_query_spec(query_spec, user_context)
+        query_spec = inputs["query"][0]
 
-        raise ValueError(
-            "Missing 'query' (QuerySpecArtifact). "
-            f"Available tables: {', '.join(sorted(self.table_names))}"
-        )
+        if not isinstance(query_spec, dict) or "type" not in query_spec:
+            raise ValueError(
+                "Invalid query spec: must be a QuerySpecArtifact "
+                "with a 'type' field"
+            )
 
-    def execute_query_spec(self, spec, user_context):
-
-        spec_type = spec.get("type")
+        spec_type = query_spec.get("type")
 
         if spec_type == "select":
             sql, params = build_select_sql(
-                spec, self.table_names, self.conn,
+                query_spec, self.table_names, self.conn,
             )
         elif spec_type == "join":
             sql, params = build_join_sql(
-                spec, self.table_names, self.conn,
+                query_spec, self.table_names, self.conn,
             )
         else:
             raise ValueError(
@@ -336,28 +347,43 @@ class Processor(RemoteActionService):
                 f"Supported: select, join"
             )
 
-        logger.info(
-            f"Executing SQL: {sql} | params: {params} | "
-            f"user={user_context.user_id if user_context else 'anonymous'}"
-        )
+        logger.info(f"Executing SQL: {sql} | params: {params}")
 
         result = self.conn.execute(sql, params)
         columns = [
             {"name": desc[0], "type": type_name(desc[1])}
             for desc in result.description
         ]
-        rows = [
-            {desc[0]: val for desc, val in zip(result.description, row)}
-            for row in result.fetchall()
-        ]
+        col_names = [desc[0] for desc in result.description]
 
-        logger.info(f"Query returned {len(rows)} rows")
+        total = 0
+        while True:
+            raw_rows = result.fetchmany(BATCH_SIZE)
+            if not raw_rows:
+                break
 
-        return {
-            "results": ("TabularArtifact", {
-                "columns": columns, "rows": rows,
-            }),
-        }
+            batch = [
+                {name: val for name, val in zip(col_names, row)}
+                for row in raw_rows
+            ]
+            total += len(batch)
+
+            is_final = len(raw_rows) < BATCH_SIZE
+            await invocation.send(
+                "results",
+                {"columns": columns, "rows": batch},
+                is_final=is_final,
+            )
+
+            if is_final:
+                break
+
+        logger.info(f"Query returned {total} rows")
+
+        if not invocation.all_outputs_closed:
+            await invocation.close()
+
+        return None
 
     @staticmethod
     def add_args(parser):
