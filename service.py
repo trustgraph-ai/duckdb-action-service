@@ -372,14 +372,12 @@ class Processor(RemoteActionService):
             ]
             total += len(batch)
 
-            is_final = len(raw_rows) < BATCH_SIZE
             await invocation.send(
                 "results",
                 {"columns": columns, "rows": batch},
-                is_final=is_final,
             )
 
-            if is_final:
+            if len(raw_rows) < BATCH_SIZE:
                 break
 
         duration_ms = int((time.monotonic() - t0) * 1000)
@@ -390,8 +388,7 @@ class Processor(RemoteActionService):
             invocation, query_spec, sql, total, duration_ms,
         )
 
-        if not invocation.all_outputs_closed:
-            await invocation.close()
+        await invocation.close()
 
         return None
 
