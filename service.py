@@ -20,8 +20,10 @@ Example remote-action config:
 }
 """
 
+import json
 import logging
 import os
+import time
 
 import duckdb
 
@@ -349,6 +351,8 @@ class Processor(RemoteActionService):
 
         logger.info(f"Executing SQL: {sql} | params: {params}")
 
+        t0 = time.monotonic()
+
         result = self.conn.execute(sql, params)
         columns = [
             {"name": desc[0], "type": type_name(desc[1])}
@@ -378,12 +382,80 @@ class Processor(RemoteActionService):
             if is_final:
                 break
 
+        duration_ms = int((time.monotonic() - t0) * 1000)
+
         logger.info(f"Query returned {total} rows")
+
+        await self._emit_explain_detail(
+            invocation, query_spec, sql, total, duration_ms,
+        )
 
         if not invocation.all_outputs_closed:
             await invocation.close()
 
         return None
+
+    async def _emit_explain_detail(
+        self, invocation, query_spec, sql, total, duration_ms,
+    ):
+        cap = invocation.explain_text_limit
+
+        def _cap(text):
+            if len(text) <= cap:
+                return text
+            return text[:cap] + f"... [{len(text)} chars]"
+
+        base_uri = (
+            invocation.parent_uri
+            or f"urn:tg:action:{invocation.run_id}:{invocation.step_id}"
+        )
+
+        spec_json = json.dumps(query_spec, indent=2)
+
+        node = {
+            "@id": base_uri + "/duckdb-query",
+            "@type": [
+                "http://www.w3.org/ns/prov#Entity",
+                "https://trustgraph.ai/ns/DuckDbQuery",
+            ],
+            "http://www.w3.org/2000/01/rdf-schema#label": [
+                {"@value": "DuckDB Query"},
+            ],
+            "https://trustgraph.ai/ns/durationMs": [
+                {"@value": str(duration_ms)},
+            ],
+            "https://trustgraph.ai/ns/sql": [
+                {"@value": _cap(sql)},
+            ],
+            "https://trustgraph.ai/ns/querySpec": [
+                {"@value": _cap(spec_json)},
+            ],
+            "https://trustgraph.ai/ns/queryType": [
+                {"@value": query_spec.get("type", "")},
+            ],
+            "https://trustgraph.ai/ns/resultCount": [
+                {"@value": str(total)},
+            ],
+            "https://trustgraph.ai/ns/columnCount": [
+                {"@value": str(len(query_spec.get("columns", [])))},
+            ],
+        }
+
+        if query_spec.get("type") == "select":
+            node["https://trustgraph.ai/ns/table"] = [
+                {"@value": query_spec.get("table", "")},
+            ]
+            if query_spec.get("filters"):
+                node["https://trustgraph.ai/ns/filterCount"] = [
+                    {"@value": str(len(query_spec["filters"]))},
+                ]
+
+        if invocation.parent_uri:
+            node["http://www.w3.org/ns/prov#wasDerivedFrom"] = [
+                {"@id": invocation.parent_uri},
+            ]
+
+        await invocation.send_explain({"graph": [node]})
 
     @staticmethod
     def add_args(parser):
