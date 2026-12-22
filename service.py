@@ -20,6 +20,8 @@ Example remote-action config:
 }
 """
 
+import datetime
+import decimal
 import json
 import logging
 import os
@@ -283,6 +285,16 @@ def build_join_sql(spec, table_names, conn):
     return sql, params
 
 
+def _coerce(val):
+    if isinstance(val, (datetime.datetime, datetime.date)):
+        return val.isoformat()
+    if isinstance(val, datetime.timedelta):
+        return val.total_seconds()
+    if isinstance(val, decimal.Decimal):
+        return float(val)
+    return val
+
+
 def type_name(duckdb_type):
     t = str(duckdb_type).upper()
     if t in ("INTEGER", "BIGINT", "SMALLINT", "TINYINT", "FLOAT", "DOUBLE",
@@ -367,7 +379,10 @@ class Processor(RemoteActionService):
                 break
 
             batch = [
-                {name: val for name, val in zip(col_names, row)}
+                {
+                    name: _coerce(val)
+                    for name, val in zip(col_names, row)
+                }
                 for row in raw_rows
             ]
             total += len(batch)
