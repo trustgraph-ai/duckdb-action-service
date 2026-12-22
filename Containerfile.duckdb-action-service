@@ -1,4 +1,4 @@
-FROM docker.io/trustgraph/trustgraph-base:3.2.0-beta5
+FROM docker.io/trustgraph/trustgraph-base:3.2.0
 
 RUN pip install --no-cache-dir duckdb
 
